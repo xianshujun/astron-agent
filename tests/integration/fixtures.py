@@ -1,82 +1,28 @@
-"""Local services shared by cross-module Console tests."""
+"""Controlled Link HTTP boundary for deterministic failure and scheduling tests."""
 
-import asyncio
+import base64
 import json
-import secrets
-import socket
 import subprocess
-import tempfile
 import threading
-import time
-from contextlib import contextmanager
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-import httpx
-from astron_console.accounts.models import User, UserProfile
 from astron_console.resources.models import Tool
-from astron_console.workflows.protocol import starter_graph
-from django.test import LiveServerTestCase, override_settings
+from harness import CORE, HERE, IntegrationCase, JsonHandler, graph_with, http_server
 
-HERE = Path(__file__).resolve().parent
-CORE = HERE.parents[1] / "core"
-
-
-@contextmanager
-def workflow_server(console_url, plugin_url, key):
-    # Pass the already-bound socket rather than racing to reclaim a free port.
-    with socket.socket() as sock, tempfile.TemporaryDirectory() as directory:
-        sock.bind(("127.0.0.1", 0))
-        url = f"http://127.0.0.1:{sock.getsockname()[1]}"
-        env = {
-            "PYTHONPATH": str(CORE),
-            "LOGURU_LEVEL": "CRITICAL",
-            "WORKFLOW_INTERNAL_API_KEY": key,
-            "CONSOLE_INTERNAL_BASE_URL": console_url,
-            "PLUGIN_BASE_URL": plugin_url,
-        }
-        process = subprocess.Popen(
-            [HERE / ".venv/workflow/bin/python", HERE / "workflow_server.py", str(sock.fileno())],
-            cwd=directory,
-            pass_fds=(sock.fileno(),),
-            env=env,
-        )
-        try:
-            deadline = time.monotonic() + 30
-            with httpx.Client(timeout=1, trust_env=False) as client:
-                while process.poll() is None:
-                    try:
-                        if client.get(f"{url}/openapi.json").is_success:
-                            break
-                    except httpx.TransportError:
-                        pass
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError("Workflow startup timed out")
-                    time.sleep(0.1)
-                else:
-                    raise RuntimeError(f"Workflow exited during startup: {process.returncode}")
-            yield url
-        finally:
-            process.terminate()
-            try:
-                process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
+TOOL_ID = "tool@echo01"
+VERSION = "V2.1"
+TOOL_APP = "tool-app"
 
 
-def echo_graph(timeout):
-    graph = starter_graph()
-    start, end = graph["nodes"]
-    plugin = {
-        "id": "plugin::echo",
+def echo_node(name="echo", source="START", retries=0, timeout=10, version=VERSION):
+    return {
+        "id": "plugin::" + name,
         "data": {
-            "label": "Echo",
-            "nodeParam": {"pluginId": "echo-id", "version": "V1.0", "operationId": "echo"},
+            "label": name,
+            "nodeParam": {"pluginId": TOOL_ID, "version": version, "operationId": "echo"},
             "retryConfig": {
                 "shouldRetry": True,
-                "maxRetries": 0,
+                "maxRetries": retries,
                 "timeout": timeout,
                 "errorStrategy": 0,
             },
@@ -87,7 +33,10 @@ def echo_graph(timeout):
                         "type": "string",
                         "value": {
                             "type": "ref",
-                            "content": {"nodeId": start["id"], "name": "AGENT_USER_INPUT"},
+                            "content": {
+                                "nodeId": source,
+                                "name": "AGENT_USER_INPUT" if source == "START" else "answer",
+                            },
                         },
                     },
                 }
@@ -95,107 +44,75 @@ def echo_graph(timeout):
             "outputs": [{"name": "answer", "schema": {"type": "string"}}],
         },
     }
-    graph["nodes"].insert(1, plugin)
-    end["data"]["inputs"][0]["schema"]["value"]["content"] = {
-        "nodeId": plugin["id"],
-        "name": "answer",
-    }
-    graph["edges"] = [
-        {"source": start["id"], "target": plugin["id"]},
-        {"source": plugin["id"], "target": end["id"]},
-    ]
-    return graph
 
 
-class LinkHandler(BaseHTTPRequestHandler):
-    def log_message(self, *args):
-        pass
+def query_of(call):
+    return json.loads(base64.b64decode(call["payload"]["message"]["query"], validate=True))
 
-    def respond(self, data):
-        body = json.dumps(data).encode()
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
 
+class LinkHandler(JsonHandler):
     def do_GET(self):
         url = urlsplit(self.path)
         if url.path != "/api/v1/tools/versions":
             return self.send_error(404)
-        self.server.queries.append(parse_qs(url.query))
-        self.respond({"code": 0, "data": {"tools": [self.server.tool]}})
+        query = parse_qs(url.query)
+        self.server.queries.append(query)
+        tools = [tool for tool in self.server.tools if tool["version"] in query["versions"]]
+        self.respond({"code": 0, "data": {"tools": tools}})
 
     def do_POST(self):
         if self.path != "/api/v1/tools/http_run":
             return self.send_error(404)
-        self.server.calls.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
-        if self.server.mode == "disconnect":
+        call = self.json_body()
+        self.server.calls.append(call)
+        mode = self.server.mode
+        if mode == "disconnect":
             return
-        if self.server.mode == "timeout":
-            self.server.release.wait(timeout=10)
-            return
-        if self.server.mode == "error":
+        if mode == "error" or (mode == "retry" and len(self.server.calls) == 1):
             return self.respond({"header": {"code": 30403, "message": "controlled failure"}})
-        self.respond(
-            {
-                "header": {"code": 0, "message": "ok"},
-                "payload": {"text": {"text": json.dumps(self.server.output)}},
-            }
-        )
-
-
-@contextmanager
-def link_server():
-    with ThreadingHTTPServer(("127.0.0.1", 0), LinkHandler) as server:
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
+        if mode == "malformed":
+            return self.respond({"header": {"code": 0, "message": "ok"}, "payload": {}})
+        value = query_of(call)["message"]
+        if value == "hold":
+            self.server.arrived.set()
+            if not self.server.release.wait(timeout=15):
+                return
+        output = {"answer": "echo:" + value} if mode != "empty" else {"answer": ""}
         try:
-            yield server
+            self.respond(
+                {
+                    "header": {"code": 0, "message": "ok"},
+                    "payload": {"text": {"text": json.dumps(output)}},
+                }
+            )
+        except (BrokenPipeError, ConnectionResetError):
+            if value != "hold":
+                raise
         finally:
-            server.shutdown()
-            thread.join()
+            if value == "hold":
+                self.server.finished.set()
 
 
-async def read_events(response):
-    async with asyncio.timeout(15):
-        content = b"".join([part async for part in response.streaming_content]).decode()
-    events = []
-    for frame in content.split("\n\n"):
-        fields = dict(line.split(": ", 1) for line in frame.splitlines() if ": " in line)
-        if "data" in fields:
-            events.append((fields.get("event", "message"), json.loads(fields["data"])))
-    return events
-
-
-@override_settings(STATIC_URL="/static/", MEDIA_URL="/media/")
-class ConsoleWorkflowCase(LiveServerTestCase):
-    # LiveServer shares the Django test DB with the engine's internal control callbacks.
-    host = "127.0.0.1"
-
+class ConsoleWorkflowCase(IntegrationCase):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
-        key = secrets.token_urlsafe(36)
-        cls.link = cls.enterClassContext(link_server())
-        cls.link_url = f"http://127.0.0.1:{cls.link.server_port}"
-        workflow_url = cls.enterClassContext(
-            workflow_server(cls.live_server_url, cls.link_url, key)
-        )
-        cls.enterClassContext(
-            override_settings(WORKFLOW_URL=workflow_url, WORKFLOW_INTERNAL_API_KEY=key)
-        )
+        cls.link = cls.enterClassContext(http_server(LinkHandler))
+        cls.start_workflow(PLUGIN_BASE_URL=cls.link.url)
 
     def setUp(self):
-        self.user = User.objects.create_user(id="integration-user", username="owner")
-        UserProfile.objects.create(uid=self.user.pk, username=self.user.username)
-        self.client.force_login(self.user)
+        super().setUp()
         self.link.calls = []
         self.link.queries = []
+        self.link.mode = "success"
+        self.link.arrived = threading.Event()
         self.link.release = threading.Event()
-        self.addCleanup(self.link.release.set)
+        self.link.finished = threading.Event()
+        self.addCleanup(self.release_request)
+        self.link.tools = []
+        self.install_tool(VERSION)
 
-    def install_echo_tool(self):
+    def install_tool(self, version):
         operation = {
             "operationId": "echo",
             "parameters": [
@@ -206,19 +123,61 @@ class ConsoleWorkflowCase(LiveServerTestCase):
         schema = {
             "openapi": "3.0.3",
             "info": {"title": "Echo", "version": "1"},
-            "servers": [{"url": self.link_url}],
+            "servers": [{"url": self.link.url}],
             "paths": {"/echo": {"get": operation}},
         }
         tool = Tool.objects.create(
             user_id=self.user.pk,
             name="echo",
-            app_id="app",
-            tool_id="echo-id",
-            version="V1.0",
+            app_id=TOOL_APP,
+            tool_id=TOOL_ID,
+            version=version,
             operation_id="echo",
             method="GET",
             end_point="/echo",
             schema=json.dumps(schema),
         )
-        self.link.tool = {"id": tool.tool_id, "version": tool.version, "schema": tool.schema}
-        self.link.output = {"answer": "response from echo"}
+        self.link.tools.append({"id": tool.tool_id, "version": tool.version, "schema": tool.schema})
+
+    def release_request(self):
+        self.link.release.set()
+        if self.link.arrived.is_set():
+            self.assertTrue(self.link.finished.wait(3), "Held Link request did not finish")
+
+    def check_requests(self, *messages, versions=None):
+        versions = versions or [VERSION] * max(1, len(messages))
+        self.assertEqual(
+            self.link.queries,
+            [
+                {"app_id": [TOOL_APP], "tool_ids": [TOOL_ID], "versions": [version]}
+                for version in versions
+            ],
+        )
+        self.assertEqual(len(self.link.calls), len(messages))
+        for index, (call, text) in enumerate(zip(self.link.calls, messages, strict=True)):
+            self.assertEqual(call["header"]["app_id"], TOOL_APP)
+            self.assertEqual(
+                call["parameter"],
+                {"tool_id": TOOL_ID, "operation_id": "echo", "version": versions[index]},
+            )
+            self.assertEqual(query_of(call), {"message": text})
+        # Use Workflow's locked jsonschema dependency to check Link's actual schema.
+        subprocess.run(
+            [
+                HERE / ".venv/workflow/bin/python",
+                "-I",
+                "-c",
+                "import json, jsonschema, sys\n"
+                "schema = json.load(open(sys.argv[1]))\n"
+                "for call in json.load(sys.stdin): jsonschema.validate(call, schema)",
+                CORE / "plugin/link/utils/json_schemas/schema_files/http_run_schema.json",
+            ],
+            input=json.dumps(self.link.calls),
+            text=True,
+            check=True,
+            timeout=10,
+        )
+
+    def execute(self, mode="success", *, text="item-7", retries=0, timeout=10):
+        self.link.mode = mode
+        return self.run_graph(graph_with(echo_node(retries=retries, timeout=timeout)), text)

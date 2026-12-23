@@ -36,20 +36,10 @@ jobs:
           uv run coverage report
 
   workflow-integration:
-    name: Console / Workflow / Plugin integration
-    runs-on: ubuntu-latest
+    name: Cross-service integration
     permissions:
       contents: read
-    timeout-minutes: 12
-    steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
-      - run: bash tests/integration/run.sh
-      - name: Check integration tests
-        run: |
-          ruff=tests/integration/.venv/console/bin/ruff
-          "$ruff" check --config console/backend/pyproject.toml tests/integration/*.py
-          "$ruff" format --check --config console/backend/pyproject.toml tests/integration/*.py
+    uses: ./.github/workflows/integration.yml
 
   # ============================================================================
   # Stage 1: Project Detection & Setup
@@ -375,7 +365,7 @@ jobs:
           echo "=== 🚀 CI Pipeline Summary ==="
           echo ""
           echo "🔐 Python Console: ${{ needs.console-backend.result }}"
-          echo "Console / Workflow / Plugin integration: ${{ needs.workflow-integration.result }}"
+          echo "Cross-service integration: ${{ needs.workflow-integration.result }}"
           echo "🔍 Project Detection: ${{ needs.detect-projects.result }}"
           echo "🔍 Quality Checks: ${{ needs.check.result }}"
           echo "🧪 Tests: ${{ needs.test.result }}"

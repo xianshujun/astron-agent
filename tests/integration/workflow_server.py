@@ -1,6 +1,8 @@
 """Run the production Workflow router without the deployment's Redis and Kafka."""
 
+import os
 import sys
+from contextlib import asynccontextmanager
 from unittest.mock import patch
 
 import uvicorn
@@ -23,8 +25,27 @@ class EventCache(dict):
         self.pop(key, None)
 
 
+@asynccontextmanager
+async def lifespan(app):
+    from workflow.extensions.fastapi.lifespan.http_client import HttpClient
+
+    await HttpClient.setup()
+    try:
+        yield
+    finally:
+        await HttpClient.close()
+
+
 if __name__ == "__main__":
-    app = FastAPI()
+    if os.environ.get("TEST_BACKEND") == "knowledge":
+        import knowledge_setup
+
+        knowledge_setup.setup()
+    if os.environ.get("TEST_BACKEND") == "database":
+        import database_setup
+
+        database_setup.setup()
+    app = FastAPI(lifespan=lifespan)
     app.include_router(console.router, prefix="/workflow/v1")
     with (
         patch.object(event_registry, "get_cache_service", return_value=EventCache()),
