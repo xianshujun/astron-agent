@@ -1,27 +1,41 @@
 name: 🚀 CI Pipeline
 
+run-name: "Fork validation / ${{ inputs.scenario }}"
+
 on:
-  push:
-    branches: [main, master, 'feature/**', 'bugfix/superteam']
-  pull_request:
-    branches: [main, master, 'feature/**', 'bugfix/superteam']
   workflow_dispatch:
+    inputs:
+      scenario:
+        type: choice
+        required: true
+        options:
+          - docs
+          - agent
+          - knowledge
+          - link
+          - rpa
+          - database
+          - multi
+          - shared
+          - empty
+          - fallback
+          - shuffle
+          - fault
+          - recovery
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: lab-${{ github.run_id }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
-  packages: write
-  attestations: write
-  id-token: write
 
 env:
   PYTHON: python3
 
 jobs:
   console-backend:
+    if: inputs.scenario == 'fault' || inputs.scenario == 'recovery'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -40,11 +54,14 @@ jobs:
     permissions:
       contents: read
     uses: ./.github/workflows/integration.yml
+    with:
+      scenario: ${{ inputs.scenario }}
 
   # ============================================================================
   # Stage 1: Project Detection & Setup
   # ============================================================================
   detect-projects:
+    if: inputs.scenario == 'fault' || inputs.scenario == 'recovery'
     name: 🔍 Detect Projects
     runs-on: ubuntu-latest
     timeout-minutes: 2
@@ -353,6 +370,14 @@ jobs:
   # ============================================================================
   # Stage 5: Summary
   # ============================================================================
+  matrix-verdict:
+    name: Verify integration result
+    needs: workflow-integration
+    if: always() && inputs.scenario != 'fault' && inputs.scenario != 'recovery'
+    runs-on: ubuntu-latest
+    steps:
+      - run: test '${{ needs.workflow-integration.result }}' = success
+
   summary:
     name: 📊 Summary
     runs-on: ubuntu-latest

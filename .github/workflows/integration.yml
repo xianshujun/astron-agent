@@ -2,9 +2,10 @@ name: Cross-service integration
 
 on:
   workflow_call:
-  workflow_dispatch:
-  schedule:
-    - cron: '17 2 * * 1'
+    inputs:
+      scenario:
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -20,9 +21,42 @@ jobs:
         with:
           fetch-depth: 2
           persist-credentials: false
+      - name: Prepare isolated Git comparison tree
+        id: probe
+        env:
+          SCENARIO: ${{ inputs.scenario }}
+        shell: python
+        run: |
+          import os, subprocess
+          def git(*args):
+              return subprocess.check_output(['git', *args], text=True).strip()
+          files = {
+              'docs': ['docs/ci-probe.md'],
+              'agent': ['core/agent/example.py'],
+              'knowledge': ['core/knowledge/example.py'],
+              'link': ['core/plugin/link/example.py'],
+              'rpa': ['core/plugin/rpa/example.py'],
+              'database': ['core/memory/database/example.py'],
+              'multi': ['core/memory/database/a.py', 'core/plugin/rpa/b.py'],
+              'shared': ['core/common/types.py'],
+              'empty': [],
+              'fallback': None,
+              'shuffle': None,
+              'fault': None,
+              'recovery': None,
+          }[os.environ['SCENARIO']]
+          base = ''
+          if files is not None:
+              for path in files:
+                  git('update-index', '--add', '--cacheinfo', '100644', git('rev-parse','HEAD:README.md'), path)
+              base = git('write-tree')
+          if os.environ['SCENARIO'] == 'fallback':
+              base = '0' * 40
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+              print('base='+base,file=out)
       - id: select
         env:
-          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_BASE: ${{ steps.probe.outputs.base }}
         run: |
           suites=$(python3 tests/integration/select_suites.py "$PR_BASE")
           echo "Selected suites: $suites"
@@ -42,6 +76,15 @@ jobs:
           persist-credentials: false
       - if: matrix.suite != 'unaffected'
         uses: astral-sh/setup-uv@v6
+      - if: inputs.scenario == 'fault' && matrix.suite == 'quick'
+        name: Change one expected output on this runner only
+        shell: python
+        run: |
+          from pathlib import Path
+          p=Path('tests/integration/test_console_workflow_plugin.py')
+          original=p.read_text()
+          assert original.count('echo:合肥 & 上海? + 7') == 1
+          p.write_text(original.replace('echo:合肥 & 上海? + 7', 'deliberate-mismatch'))
       - if: matrix.suite == 'database'
         name: Check runner's MySQL binaries (no system service needed)
         run: |
@@ -50,7 +93,13 @@ jobs:
       - if: matrix.suite != 'unaffected'
         env:
           SUITE: ${{ matrix.suite }}
-        run: bash tests/integration/run.sh "$SUITE"
+          SCENARIO: ${{ inputs.scenario }}
+        run: |
+          if [[ $SCENARIO == shuffle ]]; then
+            bash tests/integration/run.sh "$SUITE" --shuffle=1921
+          else
+            bash tests/integration/run.sh "$SUITE"
+          fi
       - if: matrix.suite == 'quick'
         name: Check integration tests
         run: |
